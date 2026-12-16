@@ -1,4 +1,5 @@
 // gdzieponiesie.pl — pośrednik do OpenRouteService (Cloudflare Worker), wersja 15
+// v39: nakordoni.eu tylko dla krajów zatwierdzonych na koncie (NK_APPROVED: RS, MK, BA, NO); 403 → ponowienie po dobie.
 // v38: ceny paliw UE z Weekly Oil Bulletin KE (KV „fuel_eu”, co tydzień z GitHub Actions); nakordoni.eu tylko dla krajów spoza biuletynu albo świeższych.
 // v37: nakordoni.eu – HTTP 403 (kraj niezatwierdzony na koncie) pomija tylko tę granicę/kraj na 7 dni, zamiast przerywać cały cron (paliwo stało od 1.12).
 // v36: nowy adres ORS api.heigit.org/openrouteservice (stary api.openrouteservice.org zwraca 410 Gone – błąd GP-1410).
@@ -42,7 +43,7 @@ const ROUTE_KV_SECONDS = 30 * 24 * 3600;
 // Wersja formatu zapisanej trasy – zmieniaj tylko, gdy zmienia się to, co zwraca summarize().
 // (Wcześniej klucz zależał od CACHE_VERSION i każde wdrożenie Workera kasowało zapamiętane trasy.)
 const ROUTE_FORMAT = 'r1';   // trasy w KV: 30 dni (drogi zmieniają się rzadko)
-const CACHE_VERSION = 'v38';
+const CACHE_VERSION = 'v39';
 const GEOCODE_URL = ORS_BASE + '/geocode/autocomplete';
 const GEOCODE_CACHE_SECONDS = 24 * 3600;
 const ORS_TIMEOUT_MS = 40000;
@@ -1077,8 +1078,10 @@ async function handleBorder(url, env, cors) {
 
 // ===================== CRON: jedyne miejsce, które pyta nakordoni.eu =====================
 // Kraje, dla których pobieramy ceny paliwa (raz na dobę). Każdy kraj = 1 zapytanie.
-const FUEL_COUNTRIES = ['PL', 'CZ', 'SK', 'HU', 'AT', 'SI', 'HR', 'MK', 'BG', 'RO', 'GR', 'TR',
-  'DE', 'IT', 'FR', 'ES', 'PT', 'NL', 'BE', 'LU', 'CH', 'DK', 'SE', 'NO', 'LT', 'LV', 'EE', 'UA', 'MD'];
+// Kraje zatwierdzone na koncie nakordoni.eu (plan Explorer: 4 w cenie; zmiana w portalu deweloperskim → Account and data).
+// Pytamy tylko o nie: inne odpowiadają HTTP 403. Ceny paliw UE i tak są z biuletynu KE (KV fuel_eu).
+const NK_APPROVED = ['RS', 'MK', 'BA', 'NO'];
+const FUEL_COUNTRIES = NK_APPROVED;
 // Pary granic poza Schengen pobierane co 3 h (oba kierunki osobno). Każda para = 1 zapytanie.
 // Lista celowo krótka: tylko granice z tras planera. Dopisz parę, gdy dojdzie nowy kierunek.
 const BORDER_PAIRS_DEFAULT = (() => {
@@ -1088,7 +1091,7 @@ const BORDER_PAIRS_DEFAULT = (() => {
     ['PL', 'UA'], ['SK', 'UA'], ['HU', 'UA'], ['RO', 'MD']];
   return g.flatMap(([a, b]) => [a + '>' + b, b + '>' + a]);
 })();
-const FUEL_EVERY_H = 72;   // paliwo: każdy kraj co 3 dni (ceny zmieniają się powoli)
+const FUEL_EVERY_H = 24;   // paliwo: każdy z krajów NK_APPROVED raz na dobę (4 zapytania)
 const NK_DAILY_BUDGET = 185; // limit nakordoni.eu to 200 zapytań na dobę – 15 zostaje w zapasie
 const FUEL_PER_RUN = 2;    // ile krajów paliwa na jedno uruchomienie crona (reszta w kolejnych)
 const FUEL_HOUR_UTC = 4;   // …o tej godzinie UTC (pierwsze uruchomienie crona po niej)
@@ -1137,10 +1140,12 @@ async function runNakordoniCron(env, now) {
   {
     const pairs = { ...prev.pairs };
     const custom = (await env.NK.get('data:granice', 'json'))?.list;
-    const allowed = new Set(Array.isArray(custom) && custom.length ? custom : BORDER_PAIRS_DEFAULT);
+    // tylko granice, których oba kraje są zatwierdzone na koncie nakordoni.eu
+    const allowed = new Set((Array.isArray(custom) && custom.length ? custom : BORDER_PAIRS_DEFAULT)
+      .filter((p) => p.split('>').every((c) => NK_APPROVED.includes(c))));
     // wszystkie granice z listy, każda najwyżej co BORDERS_EVERY_H; najpierw te, które czekają najdłużej
     // granice z krajem spoza zatwierdzonych na koncie nakordoni.eu (HTTP 403) pomijamy przez 7 dni
-    const bskip = prev.skip || {};
+    const bskip = prev.skipFor === NK_APPROVED.join() ? (prev.skip || {}) : {};   // zmiana listy krajów → pomijanie od nowa
     const due = [...allowed].filter((p) => !(bskip[p] && new Date(bskip[p]) > now))
       .filter((p) => !pairs[p] || (now.getTime() / 1000 - (pairs[p].fetched_at || 0)) / 3600 >= BORDERS_EVERY_H - 0.25)
       .sort((a, b) => (pairs[a]?.fetched_at || 0) - (pairs[b]?.fetched_at || 0));
@@ -1156,19 +1161,19 @@ async function runNakordoniCron(env, now) {
       } catch (e) {
         log.errors.push(p + ': ' + e.message);
         // 403 = kraj niezatwierdzony na koncie nakordoni.eu – tylko ta granica, reszta idzie dalej
-        if (/HTTP 403/.test(e.message)) bskip[p] = new Date(now.getTime() + 7 * 864e5).toISOString();
+        if (/HTTP 403/.test(e.message)) bskip[p] = new Date(now.getTime() + 864e5).toISOString();   // np. kraj jeszcze w weryfikacji – ponów jutro
         if (/HTTP (401|429)/.test(e.message)) stop = true; // zły klucz lub limit – kończymy do następnego okna
       }
       await sleep(PAUSE_MS);
     }
-    if (log.border_calls) await env.NK.put('borders', JSON.stringify({ pairs, skip: bskip, updated: now.toISOString() }));
+    if (log.border_calls) await env.NK.put('borders', JSON.stringify({ pairs, skip: bskip, skipFor: NK_APPROVED.join(), updated: now.toISOString() }));
     log.borders_skipped = Object.keys(bskip).filter((p) => new Date(bskip[p]) > now);
   }
 
   // --- paliwo: każdy kraj raz na dobę, porcjami po FUEL_PER_RUN krajów na uruchomienie (bez serii zapytań) ---
   // Kraje, których nakordoni.eu nie obsługuje (404), pomijamy przez 30 dni.
   const fuelPrev = (await env.NK.get('fuel', 'json')) || { byCountry: {} };
-  const skip = fuelPrev.skip || {};
+  const skip = fuelPrev.skipFor === NK_APPROVED.join() ? (fuelPrev.skip || {}) : {};   // zmiana listy krajów → od nowa
   const fetchedAt = fuelPrev.fetchedAt || {};
   const due = FUEL_COUNTRIES.filter((c) => !(skip[c] && new Date(skip[c]) > now) && hoursSince(fetchedAt[c]) >= FUEL_EVERY_H - 1)
     .sort((a, b) => hoursSince(fetchedAt[b]) - hoursSince(fetchedAt[a])).slice(0, FUEL_PER_RUN);
@@ -1189,12 +1194,12 @@ async function runNakordoniCron(env, now) {
         log.errors.push('paliwo ' + c + ': ' + e.message);
         if (/HTTP 404/.test(e.message)) { skip[c] = new Date(now.getTime() + 30 * 864e5).toISOString(); fetchedAt[c] = now.toISOString(); }
         // 403 = kraj niezatwierdzony na koncie nakordoni.eu – pomijamy go 7 dni, pozostałe kraje idą dalej
-        if (/HTTP 403/.test(e.message)) { skip[c] = new Date(now.getTime() + 7 * 864e5).toISOString(); fetchedAt[c] = now.toISOString(); }
+        if (/HTTP 403/.test(e.message)) { skip[c] = new Date(now.getTime() + 864e5).toISOString(); fetchedAt[c] = now.toISOString(); }
         if (/HTTP (401|429)/.test(e.message)) break;   // zły klucz lub limit – reszta w następnym uruchomieniu
       }
       await sleep(PAUSE_MS);
     }
-    await env.NK.put('fuel', JSON.stringify({ byCountry, fetchedAt, skip, updated: now.toISOString() }));
+    await env.NK.put('fuel', JSON.stringify({ byCountry, fetchedAt, skip, skipFor: NK_APPROVED.join(), updated: now.toISOString() }));
     status.fuel_at = now.toISOString();
   } else log.fuel = due.length ? 'pominięte – blokada po błędzie kolejek' : 'wszystkie kraje aktualne';
 

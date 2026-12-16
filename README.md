@@ -17,5 +17,6 @@ Po zmianie `assets/app.js` lub `assets/style.css` podbij `?v=` w `public/index.h
 | Ceny paliw UE (27 krajów) | Komisja Europejska – Weekly Oil Bulletin, plik „Weekly prices with Taxes” | `paliwa.yml` co piątek → KV `fuel_eu` |
 | Ceny paliw poza UE, kolejki na granicach | nakordoni.eu (plan Explorer, limit 200 zapytań/dobę) | cron Workera co 3 h → KV `fuel`, `borders`; sekret `NAKORDONI_KEY` |
 
-nakordoni.eu daje dane tylko dla krajów zatwierdzonych na koncie (teraz: RS, ME, MK, HR; każdy kolejny 2 €/mies.).
-Inne kraje odpowiadają HTTP 403 – Worker pomija je na 7 dni. Ceny ręczne: panel `admin.html` → Paliwa.
+nakordoni.eu daje dane tylko dla krajów zatwierdzonych na koncie (od 16.12.2026: RS, MK, BA, NO; każdy kolejny 2 €/mies.).
+Lista jest w Workerze jako `NK_APPROVED` – po zmianie krajów w portalu nakordoni.eu zmień ją też tam. Kolejki pobierane są
+tylko dla granic, których oba kraje są na liście (teraz RS–MK i RS–BA). Ceny ręczne: panel `admin.html` → Paliwa.
