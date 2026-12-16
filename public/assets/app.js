@@ -1500,7 +1500,10 @@ async function loadLive(){
       if(p.petrol > 0) KR[c].pb = p.petrol / RATE;
       if(p.lpg > 0 && KR[c].lpg != null) KR[c].lpg = typeof KR[c].lpg === 'object' ? KR[c].lpg : p.lpg / RATE;
     }
-    if(n) fuelSrc = 'nakordoni.eu' + (j.fuel_updated ? ', aktualizacja ' + new Date(j.fuel_updated).toLocaleDateString('pl-PL') : '') + ' (kraje bez danych: tolls.eu, 19.10.2026)';
+    const short = s => /Komisja/.test(s.name) ? 'Komisja Europejska (Weekly Oil Bulletin)' : s.name;
+    if(n) fuelSrc = (j.fuel_sources || [{name: 'nakordoni.eu', date: j.fuel_updated}])
+      .map(s => short(s) + (s.date ? ', notowanie z ' + new Date(s.date).toLocaleDateString('pl-PL') : '')).join('; ')
+      + '; kraje bez danych: tolls.eu, 19.10.2026';
     applyFuelOverrides();
     if(R) renderAll();
   }catch(e){ /* zostają ceny z pliku */ }
