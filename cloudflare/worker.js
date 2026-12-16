@@ -1,4 +1,5 @@
 // gdzieponiesie.pl — pośrednik do OpenRouteService (Cloudflare Worker), wersja 15
+// v37: nakordoni.eu – HTTP 403 (kraj niezatwierdzony na koncie) pomija tylko tę granicę/kraj na 7 dni, zamiast przerywać cały cron (paliwo stało od 1.12).
 // v36: nowy adres ORS api.heigit.org/openrouteservice (stary api.openrouteservice.org zwraca 410 Gone – błąd GP-1410).
 // v35: budżet nakordoni.eu 185/dobę (limit 200): wszystkie granice z listy co 6 h (pierwszeństwo), paliwo co 3 dni z reszty budżetu.
 // v34: pierwsze konto bez ADMIN_TOKEN – tylko dla pawel@modrzejewski.info i tylko gdy nie ma żadnego konta.
@@ -40,7 +41,7 @@ const ROUTE_KV_SECONDS = 30 * 24 * 3600;
 // Wersja formatu zapisanej trasy – zmieniaj tylko, gdy zmienia się to, co zwraca summarize().
 // (Wcześniej klucz zależał od CACHE_VERSION i każde wdrożenie Workera kasowało zapamiętane trasy.)
 const ROUTE_FORMAT = 'r1';   // trasy w KV: 30 dni (drogi zmieniają się rzadko)
-const CACHE_VERSION = 'v36';
+const CACHE_VERSION = 'v37';
 const GEOCODE_URL = ORS_BASE + '/geocode/autocomplete';
 const GEOCODE_CACHE_SECONDS = 24 * 3600;
 const ORS_TIMEOUT_MS = 40000;
@@ -1119,7 +1120,10 @@ async function runNakordoniCron(env, now) {
     const custom = (await env.NK.get('data:granice', 'json'))?.list;
     const allowed = new Set(Array.isArray(custom) && custom.length ? custom : BORDER_PAIRS_DEFAULT);
     // wszystkie granice z listy, każda najwyżej co BORDERS_EVERY_H; najpierw te, które czekają najdłużej
-    const due = [...allowed].filter((p) => !pairs[p] || (now.getTime() / 1000 - (pairs[p].fetched_at || 0)) / 3600 >= BORDERS_EVERY_H - 0.25)
+    // granice z krajem spoza zatwierdzonych na koncie nakordoni.eu (HTTP 403) pomijamy przez 7 dni
+    const bskip = prev.skip || {};
+    const due = [...allowed].filter((p) => !(bskip[p] && new Date(bskip[p]) > now))
+      .filter((p) => !pairs[p] || (now.getTime() / 1000 - (pairs[p].fetched_at || 0)) / 3600 >= BORDERS_EVERY_H - 0.25)
       .sort((a, b) => (pairs[a]?.fetched_at || 0) - (pairs[b]?.fetched_at || 0));
     log.borders_due = due.length;
     for (const p of due) {
@@ -1132,11 +1136,14 @@ async function runNakordoniCron(env, now) {
         pairs[p] = { ...normalizeBorder(data), fetched_at: Math.floor(now.getTime() / 1000) };
       } catch (e) {
         log.errors.push(p + ': ' + e.message);
-        if (/HTTP (401|403|429)/.test(e.message)) stop = true; // blokada lub limit – kończymy do następnego okna
+        // 403 = kraj niezatwierdzony na koncie nakordoni.eu – tylko ta granica, reszta idzie dalej
+        if (/HTTP 403/.test(e.message)) bskip[p] = new Date(now.getTime() + 7 * 864e5).toISOString();
+        if (/HTTP (401|429)/.test(e.message)) stop = true; // zły klucz lub limit – kończymy do następnego okna
       }
       await sleep(PAUSE_MS);
     }
-    if (log.border_calls) await env.NK.put('borders', JSON.stringify({ pairs, updated: now.toISOString() }));
+    if (log.border_calls) await env.NK.put('borders', JSON.stringify({ pairs, skip: bskip, updated: now.toISOString() }));
+    log.borders_skipped = Object.keys(bskip).filter((p) => new Date(bskip[p]) > now);
   }
 
   // --- paliwo: każdy kraj raz na dobę, porcjami po FUEL_PER_RUN krajów na uruchomienie (bez serii zapytań) ---
@@ -1162,7 +1169,9 @@ async function runNakordoniCron(env, now) {
       } catch (e) {
         log.errors.push('paliwo ' + c + ': ' + e.message);
         if (/HTTP 404/.test(e.message)) { skip[c] = new Date(now.getTime() + 30 * 864e5).toISOString(); fetchedAt[c] = now.toISOString(); }
-        if (/HTTP (401|403|429)/.test(e.message)) break;   // limit – reszta w następnym uruchomieniu
+        // 403 = kraj niezatwierdzony na koncie nakordoni.eu – pomijamy go 7 dni, pozostałe kraje idą dalej
+        if (/HTTP 403/.test(e.message)) { skip[c] = new Date(now.getTime() + 7 * 864e5).toISOString(); fetchedAt[c] = now.toISOString(); }
+        if (/HTTP (401|429)/.test(e.message)) break;   // zły klucz lub limit – reszta w następnym uruchomieniu
       }
       await sleep(PAUSE_MS);
     }
