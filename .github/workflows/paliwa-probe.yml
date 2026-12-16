@@ -1,0 +1,10 @@
+name: Paliwa – podgląd Oil Bulletin (tymczasowe)
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: pip install openpyxl
+      - run: python3 scripts/oil_bulletin_probe.py
