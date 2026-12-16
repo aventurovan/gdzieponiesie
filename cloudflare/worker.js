@@ -1,4 +1,5 @@
 // gdzieponiesie.pl — pośrednik do OpenRouteService (Cloudflare Worker), wersja 15
+// v38: ceny paliw UE z Weekly Oil Bulletin KE (KV „fuel_eu”, co tydzień z GitHub Actions); nakordoni.eu tylko dla krajów spoza biuletynu albo świeższych.
 // v37: nakordoni.eu – HTTP 403 (kraj niezatwierdzony na koncie) pomija tylko tę granicę/kraj na 7 dni, zamiast przerywać cały cron (paliwo stało od 1.12).
 // v36: nowy adres ORS api.heigit.org/openrouteservice (stary api.openrouteservice.org zwraca 410 Gone – błąd GP-1410).
 // v35: budżet nakordoni.eu 185/dobę (limit 200): wszystkie granice z listy co 6 h (pierwszeństwo), paliwo co 3 dni z reszty budżetu.
@@ -41,7 +42,7 @@ const ROUTE_KV_SECONDS = 30 * 24 * 3600;
 // Wersja formatu zapisanej trasy – zmieniaj tylko, gdy zmienia się to, co zwraca summarize().
 // (Wcześniej klucz zależał od CACHE_VERSION i każde wdrożenie Workera kasowało zapamiętane trasy.)
 const ROUTE_FORMAT = 'r1';   // trasy w KV: 30 dni (drogi zmieniają się rzadko)
-const CACHE_VERSION = 'v37';
+const CACHE_VERSION = 'v38';
 const GEOCODE_URL = ORS_BASE + '/geocode/autocomplete';
 const GEOCODE_CACHE_SECONDS = 24 * 3600;
 const ORS_TIMEOUT_MS = 40000;
@@ -954,11 +955,29 @@ async function getFx() {
 }
 
 // ---- Ceny paliwa: tylko odczyt z KV (zapisuje je cron raz na dobę) ----
+// Ceny paliw z dwóch źródeł:
+//  - fuel_eu: Weekly Oil Bulletin Komisji Europejskiej (27 krajów UE, co tydzień; zapisuje GitHub Actions „Ceny paliw UE”),
+//  - fuel:    nakordoni.eu (cron Workera; tylko kraje zatwierdzone na koncie, np. HR, MK).
+// Dla krajów UE bazą jest biuletyn; nakordoni nadpisuje go tylko świeżymi danymi (do 3 dni). Poza UE – nakordoni.
+async function mergedFuel(env) {
+  if (!env.NK) return { byCountry: {}, updated: null, sources: [] };
+  const [eu, nk] = await Promise.all([env.NK.get('fuel_eu', 'json'), env.NK.get('fuel', 'json')]);
+  const byCountry = {}, src = {};
+  for (const [c, d] of Object.entries(eu?.byCountry || {})) { byCountry[c] = d; src[c] = 'eu'; }
+  const fresh = (iso) => iso && (Date.now() - new Date(iso)) / 3600e3 < 72;
+  for (const [c, d] of Object.entries(nk?.byCountry || {})) {
+    if (!byCountry[c] || fresh(nk.fetchedAt?.[c])) { byCountry[c] = d; src[c] = 'nakordoni'; }
+  }
+  const sources = [];
+  if (Object.values(src).includes('eu')) sources.push({ name: 'Komisja Europejska – Weekly Oil Bulletin', date: eu.date || null });
+  if (Object.values(src).includes('nakordoni')) sources.push({ name: 'nakordoni.eu', date: nk.updated || null });
+  return { byCountry, src, sources, updated: eu?.date || nk?.updated || null };
+}
 let fuelMem = null, fuelMemAt = 0;
 async function getFuelPrices(codes, env) {
   if (!env.NK) return { byCountry: {} };
   if (!fuelMem || Date.now() - fuelMemAt > 10 * 60 * 1000) {
-    fuelMem = (await env.NK.get('fuel', 'json')) || { byCountry: {} };
+    fuelMem = await mergedFuel(env);
     fuelMemAt = Date.now();
   }
   const byCountry = {};
@@ -1326,13 +1345,14 @@ async function handleReverse(url, env, cors) {
 // GET /prices → ceny paliw (zł/l) ze wszystkich krajów w KV i kurs EUR z NBP – niezależnie od wyznaczania tras.
 // Nie pyta nakordoni.eu (dane z crona); kurs NBP z pamięci Workera.
 async function handlePrices(env, cors) {
-  const [fx, fuel] = await Promise.all([getFx(), env.NK ? env.NK.get('fuel', 'json') : null]);
+  const [fx, fuel] = await Promise.all([getFx(), mergedFuel(env)]);
   const r2 = (v) => (v === null ? null : Math.round(v * 100) / 100);
   const prices = {};
-  for (const [c, d] of Object.entries(fuel?.byCountry || {})) {
-    prices[c] = { diesel: r2(livePrice(d, 'diesel', fx)), petrol: r2(livePrice(d, 'petrol', fx)), lpg: r2(livePrice(d, 'lpg', fx)), updated: d.updated || null };
+  for (const [c, d] of Object.entries(fuel.byCountry || {})) {
+    prices[c] = { diesel: r2(livePrice(d, 'diesel', fx)), petrol: r2(livePrice(d, 'petrol', fx)), lpg: r2(livePrice(d, 'lpg', fx)),
+      updated: d.updated || null, src: fuel.src[c] };
   }
-  return json({ eur_pln: r2(fx.rates.EUR), fx_source: fx.source, fx_date: fx.date || null, fuel_updated: fuel?.updated || null, prices },
+  return json({ eur_pln: r2(fx.rates.EUR), fx_source: fx.source, fx_date: fx.date || null, fuel_updated: fuel.updated, fuel_sources: fuel.sources, prices },
     200, cors, { 'Cache-Control': 'public, max-age=1800' });
 }
 

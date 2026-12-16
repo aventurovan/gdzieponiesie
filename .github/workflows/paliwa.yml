@@ -1,0 +1,28 @@
+name: Ceny paliw UE (Weekly Oil Bulletin)
+
+# Co tydzień w piątek rano (biuletyn KE wychodzi w czwartek) i ręcznie: Actions → „Ceny paliw UE” → Run workflow.
+# Pobiera średnie ceny paliw z 27 krajów UE i zapisuje je w magazynie KV Workera (klucz fuel_eu). Nie zużywa limitu nakordoni.eu.
+on:
+  schedule:
+    - cron: '17 6 * * 5'
+  workflow_dispatch:
+
+concurrency: paliwa
+
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Pobranie plików z repo
+        uses: actions/checkout@v5
+
+      - name: Pobranie biuletynu i przeliczenie cen
+        run: |
+          pip install -q openpyxl
+          python3 scripts/oil_bulletin.py
+
+      - name: Zapis do KV Workera (fuel_eu)
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx --yes wrangler@4 kv key put fuel_eu --path ../paliwa-ue.json --binding NK --remote
