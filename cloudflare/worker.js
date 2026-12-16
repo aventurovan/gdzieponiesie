@@ -1,4 +1,5 @@
 // gdzieponiesie.pl — pośrednik do OpenRouteService (Cloudflare Worker), wersja 15
+// v36: nowy adres ORS api.heigit.org/openrouteservice (stary api.openrouteservice.org zwraca 410 Gone – błąd GP-1410).
 // v35: budżet nakordoni.eu 185/dobę (limit 200): wszystkie granice z listy co 6 h (pierwszeństwo), paliwo co 3 dni z reszty budżetu.
 // v34: pierwsze konto bez ADMIN_TOKEN – tylko dla pawel@modrzejewski.info i tylko gdy nie ma żadnego konta.
 // v33: panel – winiety, ceny paliw, komunikaty, baner, listy, granice do kolejek, narzędzia.
@@ -29,16 +30,18 @@
 
 import MIASTA from './miasta.json';   // baza miejscowości z GeoNames (scripts/geonames.py)
 
-const ORS_URL = 'https://api.openrouteservice.org/v2/directions/driving-car/geojson';
-const ORS_URL_HGV = 'https://api.openrouteservice.org/v2/directions/driving-hgv/geojson';
+// ORS przeniósł API: stary adres api.openrouteservice.org zwraca 410 Gone (grudzień 2026). Ten sam klucz działa pod nowym adresem.
+const ORS_BASE = 'https://api.heigit.org/openrouteservice';
+const ORS_URL = ORS_BASE + '/v2/directions/driving-car/geojson';
+const ORS_URL_HGV = ORS_BASE + '/v2/directions/driving-hgv/geojson';
 const ALLOWED_ORIGINS = ['https://gdzieponiesie.pl', 'https://www.gdzieponiesie.pl'];
 const CACHE_SECONDS = 6 * 3600;
 const ROUTE_KV_SECONDS = 30 * 24 * 3600;
 // Wersja formatu zapisanej trasy – zmieniaj tylko, gdy zmienia się to, co zwraca summarize().
 // (Wcześniej klucz zależał od CACHE_VERSION i każde wdrożenie Workera kasowało zapamiętane trasy.)
 const ROUTE_FORMAT = 'r1';   // trasy w KV: 30 dni (drogi zmieniają się rzadko)
-const CACHE_VERSION = 'v35';
-const GEOCODE_URL = 'https://api.openrouteservice.org/geocode/autocomplete';
+const CACHE_VERSION = 'v36';
+const GEOCODE_URL = ORS_BASE + '/geocode/autocomplete';
 const GEOCODE_CACHE_SECONDS = 24 * 3600;
 const ORS_TIMEOUT_MS = 40000;
 
@@ -638,7 +641,7 @@ async function handleGeocode(url, env, cors) {
       'boundary.rect.min_lon': '-25', 'boundary.rect.min_lat': '30', 'boundary.rect.max_lon': '45', 'boundary.rect.max_lat': '72',
     });
     if (layers) params.set('layers', layers);
-    const res = await fetch(GEOCODE_URL + '?' + params, { signal: AbortSignal.timeout(8000) });
+    const res = await fetch(GEOCODE_URL + '?' + params, { headers: { Authorization: env.ORS_API_KEY || '' }, signal: AbortSignal.timeout(8000) });
     if (res.status === 429) throw Object.assign(new Error('Limit wyszukiwań adresów wyczerpany. Spróbuj później.'), { code: 429 });
     if (!res.ok) throw Object.assign(new Error('Wyszukiwarka adresów zwróciła błąd (' + res.status + ').'), { code: 502 });
     return (await res.json()).features || [];
